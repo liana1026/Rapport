@@ -1,0 +1,920 @@
+---
+title: "R_project_CART"
+---
+
+#shortcuts
+(new code junk: Ctrl+Alt+I)
+(run code junk: Ctrl+shift+enter)
+(run all previous junks: Ctrl+Alt+P)
+(run next junk: Ctrl+Alt+N)
+
+#libraries
+```{r}
+library(vegan)
+library(gplots)
+library(gclus)
+library(pastecs)
+library(dplyr)
+library(tidyr)
+library(sf)
+library(ggplot2)
+library(ggspatial)
+library(maptiles)
+library(terra)
+library(cluster)  
+library(rpart)
+library(rpart.plot)
+library(partykit)
+library(randomForest)
+library(tree)
+library(rpart.plot)
+library(rpart)
+library(RColorBrewer)
+
+```
+
+
+
+#imports
+```{r}
+#Imports
+path_fishdata<- "Catoctin_FishData.csv"
+path_fishhabitat <- "Catoctin_FishHabitat.csv"
+path_fishsites <- "Catoctin_LoggerSites.csv"
+path_temperature <- "Catoctin_Temperature.csv"
+path_loggersites <- "Catoctin_LoggerSites.csv"
+
+fishdata <- read.csv(path_fishdata)
+fishhabitat <- read.csv(path_fishhabitat)
+fishsites_coordinates <- read.csv(path_fishsites)
+loggersites <- read.csv(path_loggersites)
+temperature_loggers <- read.csv(path_temperature)
+```
+
+
+#Clean data
+```{r}
+habitat <- fishhabitat
+habitat <- habitat[, names(habitat) != ""]   # add two empty columns
+
+#----------------------------------------------------------------------------------------------------
+#clean typos and spaces
+habitat <- habitat %>%
+  mutate(across(where(is.character), ~ toupper(trimws(.x)))) %>% # Remove spaces & turn uppercase
+  mutate(
+    across(starts_with("Mesohabitat"),
+           ~ recode(.x, "R5U" = "RUN")), #re-code R5U to RUN
+    across(starts_with("Substrate"),
+           ~ recode(.x,                  #re-code MO, S and RO - typos suspected
+                    "MO" = "MOSS",
+                    "S"  = NA_character_,
+                    "RO" = NA_character_)),
+    DepthL = suppressWarnings(as.numeric(DepthL))
+  )
+```
+
+#adapt data - per Reach
+
+## width & depth
+```{r}
+#average width and coefficient of variation (SD / avg) per reach
+width <- habitat %>%
+  mutate(WettedWidth = suppressWarnings(as.numeric(WettedWidth))) %>% #convert widths to nmbrs
+  group_by(ReachID) %>% # group measurements by reach id
+  summarise(
+    width_mean = mean(WettedWidth, na.rm = TRUE), #mean width
+    width_sd   = sd(WettedWidth,   na.rm = TRUE), #std width
+    width_cv   = width_sd / width_mean,           #width_cv
+    .groups = "drop"
+  )
+
+# Depth: all Depth* columns pooled (L, M, R if present)
+depth <- habitat %>%
+  select(ReachID, starts_with("Depth")) %>%
+  mutate(across(-ReachID, ~ suppressWarnings(as.numeric(.x)))) %>%
+  pivot_longer(-ReachID, values_to = "depth") %>%
+  group_by(ReachID) %>%
+  summarise(depth_mean = mean(depth, na.rm = TRUE),
+            depth_cv   = sd(depth, na.rm = TRUE) / depth_mean,
+            depth_max = max(depth, na.rm=TRUE),
+            .groups = "drop")
+```
+
+## Mesohabitat
+```{r}
+#pools / riffles / runs par reach (3 observations L, M, R par transect)
+meso <- habitat %>%
+  select(ReachID, MesohabitatL, MesohabitatM, MesohabitatR) %>%
+  pivot_longer(-ReachID, values_to = "meso") %>%
+  filter(!is.na(meso)) %>%
+  count(ReachID, meso) %>%
+  group_by(ReachID) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = meso, values_from = pct,
+              names_prefix = "pct_", values_fill = 0)
+```
+## substrates
+```{r}
+# % of each substrate per reach
+# Top + Bottom mixed ! 
+# for Top / Bottom indiv.  --> select(ReachID, starts_with("SubstrateTop")) or "SubstrateBottom"
+substrate <- habitat %>%
+  select(ReachID, starts_with("SubstrateTop"), starts_with("SubstrateBottom")) %>%
+  pivot_longer(-ReachID, values_to = "substrate") %>%
+  filter(!is.na(substrate)) %>%
+  count(ReachID, substrate) %>%
+  group_by(ReachID) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = substrate, values_from = pct,
+              names_prefix = "sub_", values_fill = 0)
+```
+## LWD
+```{r}
+
+LWDs <- habitat %>%
+  select(ReachID, LWD.Small.Count, LWD.Large.Count) %>%
+  mutate(across(starts_with("LWD"), ~ suppressWarnings(as.numeric(.x)))) %>%
+  group_by(ReachID) %>%
+  summarise(
+    lwd_small = first(na.omit(LWD.Small.Count)),   # one count per reach
+    lwd_large = first(na.omit(LWD.Large.Count)),
+    .groups = "drop"
+  ) %>%
+  mutate(lwd_total = lwd_small + lwd_large)
+  
+```
+## Temperatures use temperature from habitat document
+```{r}
+# ---- Temperature per reach (water loggers, Jun-Aug) ----
+# tw <- temperature_loggers %>%
+#   mutate(SiteName = toupper(trimws(SiteName)),
+#          DateTime = as.POSIXct(DateTime, format = "%m/%d/%Y %H:%M", tz = "UTC"),
+#          month    = as.integer(format(DateTime, "%m"))) %>%
+#   filter(trimws(Type) == "Water", month %in% 6:8, !is.na(TempC))
+# 
+# daily <- tw %>%
+#   mutate(date = as.Date(DateTime)) %>%
+#   group_by(SiteName, date) %>%
+#   summarise(drange = max(TempC) - min(TempC), .groups = "drop")
+# 
+# temp_site <- tw %>%
+#   group_by(SiteName) %>%
+#   summarise(temp_mean = mean(TempC), temp_max = max(TempC),
+#             pct_above20 = 100 * mean(TempC > 20), .groups = "drop") %>%
+#   left_join(daily %>% group_by(SiteName) %>%
+#               summarise(temp_range = mean(drange), .groups = "drop"),
+#             by = "SiteName")
+# 
+# # Logger "BB01" = reach "FBB01"; OM07A/OM07B averaged into FOM07 
+# temp_reach <- temp_site %>%
+#   mutate(ReachID = paste0("F", sub("([0-9])[AB]$", "\\1", SiteName))) %>%
+#   group_by(ReachID) %>%
+#   summarise(across(c(temp_mean, temp_max, pct_above20, temp_range), mean),
+#             .groups = "drop")
+
+# ---- Temperature per reach (from habitat data), only use mean temperatures ! 
+temp_reach <- fishhabitat %>% 
+  group_by(ReachID) %>%
+  summarise(Temp_mean = mean(Temp), .groups = "drop")
+
+
+```
+
+
+
+# merge data & focus on SAFO & SATR
+```{r}
+# ---- 1. Environment table: one row per reach ----
+env <- width %>%
+  left_join(meso,       by = "ReachID") %>%
+  left_join(substrate,  by = "ReachID") %>%
+  left_join(LWDs,       by = "ReachID") %>%
+  left_join(temp_reach, by = "ReachID") %>%
+  left_join(depth,      by = "ReachID")
+
+# ---- 2. Fish table: one row per individual SAFO / SATR ----
+trout <- fishdata %>%
+  mutate(ReachID = toupper(trimws(ReachID)),     # same cleaning as habitat
+         Species = toupper(trimws(Species)),
+         Length  = suppressWarnings(as.numeric(Length)),
+         Weight  = suppressWarnings(as.numeric(Weight))) %>%
+  filter(Species %in% c("SAFO", "SATR")) %>%
+  select(ReachID, Watershed, Date, Effort, Species, Length, Weight)
+
+# ---- 3. Add the reach's environment to every fish ----
+trout_env <- trout %>%
+  left_join(env, by = "ReachID")
+
+write.csv(trout_env, "trout_env.csv", row.names = FALSE)
+
+# ---- 4. Checks ----
+table(trout_env$Species)                                   # fish per species
+trout_env %>% distinct(ReachID, Temp_mean) %>%
+  summarise(reaches = n(), no_temp = sum(is.na(Temp_mean))) # reaches without temperature
+setdiff(unique(trout$ReachID), env$ReachID)                # fish reaches with no habitat data
+```
+
+
+
+
+
+
+# length & weight relation
+```{r}
+# ---- Subset: SAFO + SATR with length AND weight ----
+trout_lw <- trout_env %>%
+  mutate(Watershed = trimws(Watershed)) %>%
+  filter(!is.na(Length), !is.na(Weight), Length > 0, Weight > 0)
+
+# flag impossible length-weight combinations (studentised residuals of log-log fit)
+trout_lw$rstud <- rstudent(lm(log(Weight) ~ log(Length), data = trout_lw))
+print(trout_lw %>% filter(abs(rstud) > 5) %>%
+        select(ReachID, Species, Length, Weight, rstud))
+trout_clean <- trout_lw %>% filter(abs(rstud) <= 5) %>% select(-rstud)
+
+cat(nrow(trout_clean), "fish,", n_distinct(trout_clean$ReachID), "reaches\n")
+print(table(trout_clean$Watershed, trout_clean$Species))
+
+# ---- Correlation of length and weight ----
+cor_tab <- function(d) {
+  tibble(n     = nrow(d),
+         r_raw = cor(d$Length, d$Weight),                    # Pearson, raw scale
+         r_log = cor(log(d$Length), log(d$Weight)),          # Pearson, log-log
+         rho   = cor(d$Length, d$Weight, method = "spearman"),
+         b     = unname(coef(lm(log(Weight) ~ log(Length), data = d))[2]))  # W = a * L^b
+}
+cor_by <- function(d, ...) d %>% group_by(...) %>% group_modify(~ cor_tab(.x)) %>% ungroup()
+
+cor_all <- function(d) bind_rows(
+  cor_tab(d)                       %>% mutate(Species = "All", Watershed = "All"),
+  cor_by(d, Species)               %>% mutate(Watershed = "All"),
+  cor_by(d, Watershed)             %>% mutate(Species = "All"),
+  cor_by(d, Species, Watershed)
+) %>% select(Species, Watershed, everything())
+
+print(cor_all(trout_clean), digits = 3)   # after removing outliers
+print(cor_all(trout_lw %>% select(-rstud)), digits = 3)   # with outliers, for comparison
+
+# test + 95% CI for the overall log-log correlation
+cor.test(log(trout_clean$Length), log(trout_clean$Weight))
+
+# ---- Plots ----
+# raw scale (curved relationship)
+ggplot(trout_clean, aes(Length, Weight, colour = Species)) +
+  geom_point(alpha = 0.6) +
+  facet_wrap(~ Watershed) +
+  labs(title = "Trout length vs weight (raw) by watershed")
+
+# log-log (should be linear)
+ggplot(trout_clean, aes(Length, Weight, colour = Species)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.6) +
+  scale_x_log10() + scale_y_log10() +
+  facet_wrap(~ Watershed) +
+  labs(title = "Trout length vs weight (log-log) by watershed")
+
+# length distribution
+ggplot(trout_clean, aes(Length, fill = Species)) +
+  geom_histogram(bins = 40, position = "stack") +
+  facet_wrap(~ Watershed, scales = "free_y") +
+  labs(title = "Length distribution by watershed")
+
+```
+on the log scale, r = 0.997, so length explains about 99% of the variation in weight
+Claude: Exponent: b ≈ 3.03, essentially 3. This is isometric growth, meaning fish keep the same body shape as they get bigger. They don’t get noticeably slimmer or stockier with size. The value is almost the same for the different species groups in the two reaches. 
+
+
+only use either size / weight as those two variables are strongly correlated
+
+if we wan't to classify the fishes into size groupes (2) and explain the groups based on environmental parameters only available for the reaches it might be good to check the homo-/ heterogeneity of fish sizes for the different reaches
+
+# env. ava.
+```{r}
+env_vars  <- c("width_mean","width_sd","width_cv","pct_POOL","pct_RIFF","pct_RUN",
+               "sub_BE","sub_BO","sub_CL","sub_CO","sub_GR","sub_SA","sub_SI","sub_MOSS",
+               "lwd_small","lwd_large", "depth_mean", "depth_cv", "depth_max", "Temp_mean")
+
+```
+
+
+# merge data per reach
+```{r}
+# ---- One row per reach: % small, % large, + environment ----
+cut_mm <- 100     
+trout_ps <- trout_clean %>%
+  mutate(size = factor(ifelse(Length >= cut_mm, "large", "small"),
+                       levels = c("small", "large")))
+trout_ps <- trout_ps %>%
+  mutate(size_class = size)  
+
+table(trout_ps$size)  
+```
+
+# merge data per reach - size percentages (exclude reaches with <5 fishes)
+## exclude Reach <5 fish (sum fishes up to reach - eval. percentages based on cut_mm def. above)
+```{r}
+reach_ps <- trout_ps %>%
+  group_by(ReachID) %>%
+  summarise(Watershed      = first(Watershed),
+            n_fish         = n(),
+            n_small        = sum(size == "small"),
+            n_large        = sum(size == "large"),
+            
+            
+            pct_small_fish = 100 * n_small / n_fish,
+            pct_large_fish = 100 * n_large / n_fish,
+            median_length  = median(Length),
+            across(all_of(c(env_vars)), first),
+            .groups = "drop")
+
+
+# keep reaches with enough fish for a percentage to mean something, and with habitat data
+reach_ps_5 <- reach_ps %>% filter(n_fish >= 5, !is.na(width_mean))
+nrow(reach_ps); nrow(reach_ps_5)                 # 54 reaches -> 36 usable
+summary(reach_ps_5$pct_large_fish)
+
+
+```
+# Fish distribution among reaches 
+ICC stands for intra-class correlation. it measures how much of the variation in fish size is explained by which reach a fish comes from
+
+Close to 0: fish in the same reach are no more alike than fish from different reaches. Reach doesn’t matter, and the fish size is essentially random with respect to location.
+Close to 1: fish in the same reach are nearly identical in size class, and the differences are almost entirely between reaches. Some reaches are mostly small fish, others mostly large.
+In between (e.g. 0.4): about 40% of the variation lies between reaches and 60% among fish within a reach
+```{r}
+trout_ps <- trout_ps %>%
+  mutate(large = as.integer(size_class == "large"),
+         date  = as.Date(Date, format = "%m/%d/%Y"))
+
+# ---- 1. Reach table: how mixed is each reach? ----
+reach_tab <- trout_ps %>%
+  group_by(ReachID) %>%
+  summarise(Watershed = first(Watershed), n = n(), n_large = sum(large),
+            p_large = mean(large), medL = median(Length),
+            date = first(date), Effort = first(Effort),
+            across(all_of(c(env_vars)), first), .groups = "drop") %>%
+  mutate(type = cut(p_large, c(-.01, 0, .2, .8, .999, 1),
+                    labels = c("all small", "mostly small (<=20% large)", "mixed (20-80%)",
+                               "mostly large (>=80%)", "all large")))
+reach_tab %>% group_by(type) %>% summarise(reaches = n(), fish = sum(n))
+
+# ---- 2. How much of the variation lies between reaches? ----
+icc <- function(y, g) {                       # ANOVA estimator of the intra-class correlation
+  g <- factor(g); k <- nlevels(g); N <- length(y); ni <- table(g)
+  n0 <- (N - sum(ni^2) / N) / (k - 1)
+  m <- anova(lm(y ~ g)); msb <- m[1, 3]; msw <- m[2, 3]
+  (msb - msw) / (msb + (n0 - 1) * msw)
+}
+cat("ICC size class:", round(icc(trout_ps$large, trout_ps$ReachID), 3),
+    "| ICC log(Length):", round(icc(log(trout_ps$Length), trout_ps$ReachID), 3), "\n")
+for (w in unique(trout_ps$Watershed)) {
+  x <- filter(trout_ps, Watershed == w)
+  cat(w, ": ICC size class", round(icc(x$large, x$ReachID), 3), "\n")
+}
+
+# ceiling: accuracy if we knew each reach's majority class perfectly
+oracle <- trout_ps %>% group_by(ReachID) %>% mutate(pm = as.integer(mean(large) >= .5)) %>% ungroup()
+cat("Oracle accuracy:", round(mean(oracle$pm == oracle$large), 3),
+    "| baseline:", round(max(mean(trout_ps$large), 1 - mean(trout_ps$large)), 3), "\n")
+
+# do reaches differ at all? (reaches with >= 5 fish)
+big <- filter(trout_ps, ReachID %in% reach_tab$ReachID[reach_tab$n >= 5])
+chisq.test(table(big$ReachID, big$large), simulate.p.value = TRUE, B = 5000)
+
+# plot: length per reach
+# ---- plots at reach level (reaches with >= 5 fish) ----
+r5 <- filter(reach_tab, n >= 5) %>%
+  mutate(ReachID = factor(ReachID, levels = ReachID[order(p_large)]))
+
+# 1. proportion of large fish per reach
+ggplot(r5, aes(ReachID, 100 * p_large, fill = Watershed)) +
+  geom_col() +
+  geom_text(aes(label = n), vjust = -0.3, size = 2.5) +      # fish per reach
+  facet_grid(~ Watershed, scales = "free_x", space = "free_x") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 90, vjust = .5, hjust = 1, size = 7),
+        legend.position = "none") +
+  labs(x = "Reach", y = "% large fish",
+       title = "Proportion of large fish per reach (>= 5 fish)",
+       subtitle = "Numbers on top = fish per reach")
+
+# 2. median length per reach, with the size cutoff
+ggplot(r5, aes(ReachID, medL, size = n, colour = Watershed)) +
+  geom_point() +
+  geom_hline(yintercept = cut_mm, colour = "red", linetype = 2) +
+  facet_grid(~ Watershed, scales = "free_x", space = "free_x") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 90, vjust = .5, hjust = 1, size = 7)) +
+  labs(x = "Reach", y = "Median length (mm)", size = "Fish",
+       title = "Median fish length per reach; red line = size cutoff")
+
+```
+--> take a look at Big hunting individually - more extreme values - but also less data
+
+```{r}
+library(dplyr); library(ggplot2); library(tidyr)
+
+plot_df <- reach_ps %>%
+  mutate(ReachID = reorder(ReachID, pct_large_fish),      # order reaches by % large fish
+         few     = n_fish < 5) %>%                          # flag reaches with very few fish
+  pivot_longer(c(pct_small_fish, pct_large_fish), names_to = "size", values_to = "pct") %>%
+  mutate(size = factor(ifelse(size == "pct_large_fish", "large", "small"),
+                       levels = c("large", "small")))
+
+ggplot(plot_df, aes(ReachID, pct, fill = size, alpha = few)) +
+  geom_col(width = 0.85) +
+  geom_text(data = distinct(plot_df, ReachID, Watershed, n_fish),
+            aes(ReachID, 102, label = n_fish), inherit.aes = FALSE,
+            size = 2.5, angle = 90, hjust = 0) +                  # fish per reach on top
+  scale_fill_manual(values = c(small = "#9ecae1", large = "#08519c"),
+                    labels = c(small = "small", large = paste0("large (>= ", cut_mm, " mm)"))) +
+  scale_alpha_manual(values = c(`FALSE` = 1, `TRUE` = 0.45), guide = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)), breaks = seq(0, 100, 25)) +
+  facet_grid(~ Watershed, scales = "free_x", space = "free_x") +
+  labs(x = "Reach (ordered by % large fish)", y = "% of fish", fill = "Size class",
+       title = "Size composition of trout per reach",
+       subtitle = "Numbers on top = fish per reach; faded bars = fewer than 5 fish") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 7),
+        panel.grid.major.x = element_blank(), legend.position = "top")
+```
+visually there seems to be a difference between the reaches !
+
+# proportion of large fish per reach
+```{r}
+
+# ---- 4. Reach-level analysis: proportion of large fish per reach (>= 5 fish) ----
+# one row per reach, no fish weights (weighting by fish count would re-create pseudoreplication)
+screen_vars <- c(env_vars)
+screen <- sapply(screen_vars, function(v) {
+  x <- reach_ps_5[[v]]; ok <- !is.na(x)
+  c(n_reaches = sum(ok),
+    rho = cor(x[ok], reach_ps_5$pct_large_fish[ok], method = "spearman"),
+    p   = cor.test(x[ok], reach_ps_5$pct_large_fish[ok], method = "spearman", exact = FALSE)$p.value)
+}) %>% t() %>% as.data.frame()
+screen$p_holm <- p.adjust(screen$p, "holm")        # correct for testing many variables
+round(screen[order(screen$p), ], 3)
+
+
+# look at the relationship
+#ggplot(reach_ps_5, aes(temp_range, pct_large_fish, colour = Watershed, size = n)) +
+ # geom_point() + labs(y = "proportion large fish")
+
+# does it hold within each watershed?
+#reach_ps_5 %>% filter(!is.na(temp_range)) %>% group_by(Watershed) %>%
+ # summarise(n = n(), rho = cor(temp_range, p_large, method = "spearman"))
+
+
+```
+--> depth seems to be relevant !
+
+# ***CART based on Script4 - numerous CART tests
+#regression tree width mean < / !< 5, regression tree comparison - percentages per reach
+```{r}
+rtree1 <- ctree(pct_large_fish ~depth_max, data=reach_ps_5) #regression tree, reaches <5 fish removed
+rtree1
+rtree2 <- ctree(pct_large_fish ~depth_max, data=reach_ps) #regression tree
+rtree2
+plot(rtree1, type= "simple", main="percentage of large fish")
+plot(rtree2, type= "simple", main="percentage of large fish (except reaches <5 fish)")
+
+```
+--> there are two types of reachse: 
+shallow reaches (<=26.5 cm), mean pct. of large fish: 15, number of reaches: 14
+depth reaches (>26.5 cm), mean pct. of large fish: 44, number of reaches: 40
+--> deeper reaches --> more large fish
+# classification tree, two classes: small and large per fish
+```{r}
+form <- as.formula(
+  paste("size ~", paste(env_vars, collapse = " + ")) 
+)
+
+ctree4 <- ctree(form, data = trout_ps) #classification tree
+plot(ctree4)
+```
+Mean water depth is the most important predictor of whether fish are large or small.
+here its 12 and not 26 cm. 
+Shallow reaches with relatively little run habitat are dominated by small fish.
+Shallow reaches with a high proportion of run habitat contain almost exclusively small fish
+Moderately deep reaches still contain mostly small fish, but more large fish than the shallow-reach groups.
+Deep reaches that also contain very deep spots have a majority of large fish.
+
+# regression tree on indiv. fish - predicts mean fish length
+```{r, fig.width=17, fig.height=6}
+
+form2 <- as.formula(
+  paste("Length ~", paste(env_vars, collapse = " + "))
+)
+
+rtree5 <- ctree(form2, data=trout_ps) #regression tree
+dev.new(width = 20, height = 8)
+plot(rtree5, type = "extended")
+plot(rtree5, type="simple")
+```
+fish length seems to be primarily controlled by depth_mean, depth_max, pct_run and sub_BE
+In shallow reaches dominated by run habitat (>60%), the average fish length is about 72.5 mm.
+Among shallow reaches with less run habitat, those containing bedrock substrate have the largest fish on this side of the tree (~111 mm).
+In deeper reaches without very deep pools, warmer sites tend to contain larger fish.
+# regression tree rpart library per fish
+(https://quantdev.ssri.psu.edu/tutorials/introduction-classification-regression-trees)
+```{r}
+rtree.fit <- rpart(form2, 
+                  data=trout_ps,
+                  method="anova", #for regression tree
+              )
+printcp(rtree.fit)
+rsq.rpart(rtree.fit)
+
+plot(rtree.fit, uniform=TRUE, 
+    main="Regression Tree for Fish length")
+text(rtree.fit, use.n=TRUE, all=TRUE, cex=.8)
+prp(rtree.fit)
+# prune the tree based on minimim xerror
+pruned.rtree.fit<- prune(rtree.fit, cp= rtree.fit$cptable[which.min(rtree.fit$cptable[,"xerror"]),"CP"])
+
+# plot the pruned tree using prp() in the rpart.plot package 
+prp(pruned.rtree.fit, main="Pruned Regression Tree for Median Home Value")
+```
+Unlike ctree, rpart does not show p-values. Instead, it chooses splits that reduce the residual sum of squares as much as possible.
+Shallow reaches dominated by run habitat contain the smallest fish in the dataset (mean length ≈ 73 mm).
+So among reaches with lower run cover: Wider streams support much larger fish.
+Reaches that are both deep and wide contain the largest fish.
+The methods use different splitting criteria:
+ctree: statistical hypothesis testing, tends to be conservative.
+rpart: maximizes reduction in residual variance, tends to grow larger trees and can favor variables with many possible split points.
+For interpretation in a scientific report, I would generally trust the ctree structure more, especially because it reduces variable-selection bias. The fact that both trees place depth variables at the top is strong evidence that depth is genuinely important for fish length in your dataset.
+11% cross-validated explained variance.
+So: The tree has modest predictive ability. Habitat variables explain some variation in fish length, but most variation remains unexplained.
+This is very common for biological data.
+#regression tree - pct large fish per reach
+```{r fig.width=17, fig.height=6}
+
+form3 <- as.formula(
+  paste("pct_large_fish ~", paste(env_vars, collapse = " + "))
+)
+
+rtree6 <- ctree(form3, data=reach_ps) #regression tree
+dev.new(width = 20, height = 8)
+plot(rtree6, type = "extended")
+plot(rtree6, type="simple")
+```
+no statistical significative split found
+# Claude
+
+## regression
+## ***Claude: trees per subgroup (species x watershed)
+
+Uses `reach_ps` / `reach_ps_5` (percentage of small / large fish per reach), `trout_ps` and `env_vars`.
+
+### helpers
+```{r tree-helpers}
+# Which % do we model?  "pct_large_fish" or "pct_small_fish" (mirror images: same tree, flipped means)
+response  <- "pct_large_fish"
+resp_word <- if (response == "pct_large_fish") "large" else "small"
+
+# readable names for the plots (names = column in the data, values = label shown in the tree)
+var_lab <- c(width_mean = "Width_mean_m",  width_sd = "Width_SD_m",  width_cv = "Width_CV",
+             pct_POOL   = "Pool_pct",      pct_RIFF = "Riffle_pct",  pct_RUN  = "Run_pct",
+             sub_BE = "Sub_BE_pct", sub_BO = "Boulder_pct", sub_CL = "Clay_pct", sub_CO = "Cobble_pct",
+             sub_GR = "Gravel_pct", sub_SA = "Sand_pct",    sub_SI = "Silt_pct", sub_MOSS = "Moss_pct",
+             lwd_small = "LWD_small_n", lwd_large = "LWD_large_n",
+             depth_mean = "Depth_mean_cm", depth_cv = "Depth_CV", depth_max = "Depth_max_cm",
+             Temp_mean = "Temp_mean_C")
+lab <- function(v) ifelse(v %in% names(var_lab), var_lab[v], v)
+
+# Reach table for ANY subset of fish, built exactly like reach_ps -> reach_ps_5
+# (>= 5 fish of that subset in the reach, habitat data present)
+make_reach_ps <- function(fish, min_n = 5) {
+  fish %>%
+    group_by(ReachID) %>%
+    summarise(Watershed      = first(Watershed),
+              n_fish         = n(),
+              pct_small_fish = 100 * mean(size == "small"),
+              pct_large_fish = 100 * mean(size == "large"),
+              across(all_of(env_vars), first),
+              .groups = "drop") %>%
+    filter(n_fish >= min_n, !is.na(width_mean))
+}
+cat("make_reach_ps() reproduces reach_ps_5:",
+    isTRUE(all.equal(make_reach_ps(trout_ps)[[response]], reach_ps_5[[response]])), "\n")
+
+# tree settings (own names, so `ctl` from earlier chunks is not overwritten)
+minbucket_reach <- 5                        # smallest allowed group of reaches in a leaf
+min_reaches     <- 2 * minbucket_reach      # fewer reaches than this cannot be split at all
+ctl_scan <- ctree_control(mincriterion = 0.95, minbucket = minbucket_reach,
+                          minsplit = 10, maxsurrogate = 3)    # surrogates keep reaches with NAs
+plot_no_split <- TRUE                       # FALSE = draw only trees that contain >= 1 split
+
+# leave-one-reach-out R2: 0 = no better than the average, negative = worse than the average
+loo_r2 <- function(f, dat) {
+  pr <- sapply(seq_len(nrow(dat)), function(i)
+    predict(ctree(f, data = dat[-i, ], control = ctl_scan), newdata = dat[i, ]))
+  1 - sum((dat[[response]] - pr)^2) / sum((dat[[response]] - mean(dat[[response]]))^2)
+}
+
+# plain-language rule of every leaf, e.g. "Depth_mean_cm <= 11.85  AND  Run_pct > 20"
+leaf_rules <- function(m) {
+  rules <- character(0)
+  walk <- function(node, path) {
+    if (is.terminal(node)) {
+      rules[as.character(id_node(node))] <<-
+        if (length(path)) paste(path, collapse = "  AND  ") else "all reaches (no split)"
+      return(invisible())
+    }
+    cs <- character_split(split_node(node), data = m$data, digits = 2)
+    for (k in seq_along(kids_node(node)))
+      walk(kids_node(node)[[k]], c(path, paste(cs$name, cs$levels[k])))
+  }
+  walk(node_party(m), character(0))
+  rules
+}
+
+# one line of statistics per leaf
+leaf_stats <- function(m, dat) {
+  dat$node <- predict(m, type = "node")
+  dat$y    <- dat[[response]]
+  dat %>% group_by(node) %>%
+    summarise(n_reaches = n(), mean_pct = mean(y), min_pct = min(y), max_pct = max(y),
+              reaches = paste(ReachID, collapse = ", "), .groups = "drop") %>%
+    mutate(rule = leaf_rules(m)[as.character(node)])
+}
+
+# custom leaf box; the text lines and the box colour are supplied as functions of the leaf's row
+node_leaf <- function(obj, stats, lines, fill, ...) {
+  rval <- function(node) {
+    id  <- id_node(node)
+    s   <- stats[stats$node == id, ]
+    txt <- lines(s)
+    nstr <- txt[which.max(nchar(txt))]
+    pushViewport(viewport(x = unit(0.5, "npc"), y = unit(0.85, "npc"), just = c("center", "top"),
+                          width = unit(1, "strwidth", nstr) * 1.2,
+                          height = unit(length(txt) + 1, "lines"), name = paste0("leaf", id)))
+    grid.rect(gp = gpar(fill = fill(s)))
+    for (i in seq_along(txt)) grid.text(txt[i], y = unit(length(txt) - i + 1, "lines"))
+    pushViewport(viewport(x = unit(0.5, "npc"), y = unit(1, "npc"),
+                          width = max(unit(1, "lines"), unit(1.3, "strwidth", as.character(id))),
+                          height = unit(1, "lines")))
+    grid.rect(gp = gpar(fill = "white")); grid.text(as.character(id))
+    popViewport(2)
+  }
+  rval
+}
+class(node_leaf) <- "grapcon_generator"
+
+# leaf text / colour for the reach-level trees (white 0% -> blue 100%)
+pal_blue <- colorRampPalette(c("#f7fbff", "#6baed6"))(101)
+lines_pct <- function(s) c(paste0(s$n_reaches, " reaches"),
+                           paste0("mean ", round(s$mean_pct), "% ", resp_word),
+                           paste0("(range ", round(s$min_pct), "-", round(s$max_pct), "%)"))
+fill_pct  <- function(s) pal_blue[round(s$mean_pct) + 1]
+```
+
+### regression trees A: % of fish per reach (one row per reach)
+How to read one tree: the oval is a split (variable and p-value), the number in the small square is the node number,
+the label on each branch is the condition, and each coloured box is a group of reaches (number of reaches,
+mean % of the chosen size class, range). Under every plot the same information is printed as text, one line per node.
+```{r tree-scan, fig.width=10, fig.height=5.5}
+ws_names     <- unique(trout_ps$Watershed)
+species_sets <- list("SAFO + SATR" = c("SAFO", "SATR"), "SAFO" = "SAFO", "SATR" = "SATR")
+ws_sets      <- c(list("Both watersheds" = ws_names), setNames(as.list(ws_names), ws_names))
+# predictors: env_vars (habitat + Temp_mean). To compare without temperature, add e.g.
+# pred_sets <- list("env_vars" = env_vars, "habitat only" = setdiff(env_vars, "Temp_mean"))
+pred_sets    <- list("env_vars" = env_vars)
+
+fit_one <- function(sp, ws, ps) {
+  label <- paste0(sp, " | ", ws)
+  fish  <- trout_ps %>% filter(Species %in% species_sets[[sp]], Watershed %in% ws_sets[[ws]])
+  dat   <- if (sp == "SAFO + SATR") filter(reach_ps_5, Watershed %in% ws_sets[[ws]])   # ready-made table
+           else make_reach_ps(fish)                                                     # same recipe, one species
+  vars  <- pred_sets[[ps]]
+  vars  <- vars[sapply(vars, function(v) n_distinct(dat[[v]], na.rm = TRUE) > 1)]       # drop constants
+
+  out <- tibble(species = sp, watershed = ws, predictors = ps, n_reaches = nrow(dat),
+                splits = NA_integer_, splits_on = NA_character_, loo_R2 = NA_real_, verdict = "")
+  if (nrow(dat) < min_reaches || length(vars) == 0) {
+    out$verdict <- paste0("not fitted: fewer than ", min_reaches, " reaches with >= 5 fish")
+    message(label, ": skipped (", nrow(dat), " reaches)")
+    return(out)
+  }
+
+  dat <- dat %>% rename(any_of(setNames(names(var_lab), var_lab)))              # readable names
+  f   <- as.formula(paste(response, "~", paste(lab(vars), collapse = " + ")))
+  m   <- ctree(f, data = dat, control = ctl_scan)
+  st  <- leaf_stats(m, dat)
+
+  out$splits    <- nrow(st) - 1
+  out$splits_on <- if (out$splits == 0) "(no split)" else
+    paste(unique(na.omit(unlist(nodeapply(m, ids = nodeids(m), FUN = function(n) {
+      s <- split_node(n); if (is.null(s)) NA_character_ else names(m$data)[varid_split(s)] })))),
+      collapse = ", ")
+  out$loo_R2    <- round(loo_r2(f, dat), 3)
+  out$verdict   <- if (out$splits == 0) "no split: no variable explains the percentage"
+    else if (out$loo_R2 >= 0.2) "split predicts held-out reaches"
+    else if (out$loo_R2 > 0)    "split, weak prediction of held-out reaches"
+    else                        "split, but does NOT predict held-out reaches"
+
+  if (out$splits > 0 || plot_no_split)
+    plot(m, terminal_panel = node_leaf,
+         tp_args = list(stats = st, lines = lines_pct, fill = fill_pct), ep_args = list(digits = 2),
+         main = paste0(label, "\n", nrow(dat), " reaches | response = % ", resp_word, " fish (>= ", cut_mm,
+                       " mm = large) per reach | leave-one-reach-out R2 = ", out$loo_R2,
+                       "\nOval = split (variable, p-value) | square = node number | box colour: darker = higher %"))
+
+  cat("\n", strrep("=", 90), "\n", label, "  --  ", nrow(dat), " reaches, leave-one-reach-out R2 = ",
+      out$loo_R2, "\n", sep = "")
+  for (i in seq_len(nrow(st)))
+    cat("  Node ", st$node[i], ": ", st$rule[i], "\n          -> ", st$n_reaches[i],
+        " reaches, mean ", round(st$mean_pct[i]), "% ", resp_word, " fish (range ",
+        round(st$min_pct[i]), "-", round(st$max_pct[i]), "%)\n", sep = "")
+  cat("  Verdict: ", out$verdict, "\n", sep = "")
+  out
+}
+
+grid <- expand.grid(sp = names(species_sets), ws = names(ws_sets), ps = names(pred_sets),
+                    stringsAsFactors = FALSE) %>%
+  arrange(factor(sp, names(species_sets)), factor(ws, names(ws_sets)), factor(ps, names(pred_sets)))
+results <- bind_rows(lapply(seq_len(nrow(grid)), function(i) fit_one(grid$sp[i], grid$ws[i], grid$ps[i])))
+```
+
+### overview of all subgroups
+```{r tree-overview}
+print(as.data.frame(results %>% select(-predictors)), right = FALSE)
+```
+`loo_R2`: how well the tree predicts reaches it has not seen (0 = no better than the average, negative = worse).
+
+### regression trees B: length of individual fish (one row per fish)
+Same subgroups, same layout. Each leaf shows how many fish it holds **and from how many reaches**.
+A leaf with many fish from only 2-3 reaches is a reach effect, not a general pattern.
+The p-values here are too optimistic (fish of one reach share one environment), so trust `cv_R2` instead.
+```{r tree-length, fig.width=10, fig.height=5.5}
+# Same fish as above (fish from reaches with >= 5 fish and habitat data), response = Length.
+# CAUTION: every fish of a reach carries the same environment, so the p-values treat ~900 fish as
+# independent although there are only ~36 different environments -> trees get larger than the data justify.
+# Therefore each tree is also tested on reaches it has NOT seen (cross-validated R2, reaches held out).
+minbucket_fish <- 30                        # smallest allowed group of fish in a leaf (lower = bigger trees)
+ctl_fish <- ctree_control(mincriterion = 0.95, minbucket = minbucket_fish, maxsurrogate = 3)
+
+usable_reaches <- function(sp, ws) {
+  if (sp == "SAFO + SATR") filter(reach_ps_5, Watershed %in% ws_sets[[ws]])$ReachID
+  else make_reach_ps(trout_ps %>% filter(Species %in% species_sets[[sp]],
+                                         Watershed %in% ws_sets[[ws]]))$ReachID
+}
+
+# leaf statistics (fish level): how many fish, from how many reaches, mean and SD of length
+leaf_stats_len <- function(m, dat) {
+  dat$node <- predict(m, type = "node")
+  dat %>% group_by(node) %>%
+    summarise(n_fish = n(), n_reaches = n_distinct(ReachID),
+              mean_len = mean(Length), sd_len = sd(Length), .groups = "drop") %>%
+    mutate(rule = leaf_rules(m)[as.character(node)])
+}
+len_q     <- quantile(trout_ps$Length, c(0.05, 0.95))
+lines_len <- function(s) c(paste0(s$n_fish, " fish / ", s$n_reaches, " reaches"),
+                            paste0("mean ", round(s$mean_len), " mm"),
+                            paste0("(SD ", round(s$sd_len), " mm)"))
+fill_len  <- function(s) pal_blue[round(100 * min(max((s$mean_len - len_q[1]) / (len_q[2] - len_q[1]), 0), 1)) + 1]
+
+fit_len <- function(sp, ws, K = 10, seed = 42) {
+  label <- paste0(sp, " | ", ws)
+  ok    <- usable_reaches(sp, ws)
+  fish  <- trout_ps %>% filter(Species %in% species_sets[[sp]], Watershed %in% ws_sets[[ws]],
+                               ReachID %in% ok)
+  out <- tibble(species = sp, watershed = ws, fish = nrow(fish), reaches = length(ok),
+                splits = NA_integer_, splits_on = NA_character_, cv_R2 = NA_real_, verdict = "")
+  if (length(ok) < min_reaches) {
+    out$verdict <- paste0("not fitted: fewer than ", min_reaches, " reaches with >= 5 fish")
+    message(label, ": skipped (", length(ok), " reaches)"); return(out)
+  }
+  vars <- env_vars[sapply(env_vars, function(v) n_distinct(fish[[v]], na.rm = TRUE) > 1)]
+  fish <- fish %>% rename(any_of(setNames(names(var_lab), var_lab)))             # readable names
+  f    <- as.formula(paste("Length ~", paste(lab(vars), collapse = " + ")))
+  m    <- ctree(f, data = fish, control = ctl_fish)
+  st   <- leaf_stats_len(m, fish)
+
+  # cross-validated R2: whole reaches are held out; baseline = mean length of the training fish
+  set.seed(seed)
+  fold <- setNames(sample(rep(seq_len(min(K, length(ok))), length.out = length(ok))), ok)[fish$ReachID]
+  sse <- 0; sst <- 0
+  for (k in unique(fold)) {
+    tr <- fold != k
+    p  <- predict(ctree(f, data = fish[tr, ], control = ctl_fish), newdata = fish[!tr, ])
+    sse <- sse + sum((fish$Length[!tr] - p)^2)
+    sst <- sst + sum((fish$Length[!tr] - mean(fish$Length[tr]))^2)
+  }
+  out$splits    <- nrow(st) - 1
+  out$splits_on <- if (out$splits == 0) "(no split)" else
+    paste(unique(na.omit(unlist(nodeapply(m, ids = nodeids(m), FUN = function(n) {
+      s <- split_node(n); if (is.null(s)) NA_character_ else names(m$data)[varid_split(s)] })))),
+      collapse = ", ")
+  out$cv_R2     <- round(1 - sse / sst, 3)
+  out$verdict   <- if (out$splits == 0) "no split: no variable explains fish length"
+    else if (out$cv_R2 >= 0.10) "predicts fish length in held-out reaches"
+    else if (out$cv_R2 > 0)     "weak prediction in held-out reaches"
+    else                        "does NOT predict fish length in held-out reaches"
+
+  if (out$splits > 0 || plot_no_split)
+    plot(m, terminal_panel = node_leaf,
+         tp_args = list(stats = st, lines = lines_len, fill = fill_len), ep_args = list(digits = 2),
+         main = paste0(label, "  (regression tree on individual fish)\n", nrow(fish), " fish from ", length(ok),
+                       " reaches | response = fish length (mm) | cross-validated R2 (reaches held out) = ", out$cv_R2,
+                       "\nOval = split (variable, p-value; p-values assume independent fish = too optimistic) | square = node | darker = longer fish"))
+
+  cat("\n", strrep("=", 90), "\n", label, "  --  ", nrow(fish), " fish, ", length(ok),
+      " reaches, cross-validated R2 = ", out$cv_R2, "\n", sep = "")
+  for (i in seq_len(nrow(st)))
+    cat("  Node ", st$node[i], ": ", st$rule[i], "\n          -> ", st$n_fish[i], " fish from ", st$n_reaches[i],
+        " reaches, mean length ", round(st$mean_len[i]), " mm (SD ", round(st$sd_len[i]), ")\n", sep = "")
+  cat("  Verdict: ", out$verdict, "\n", sep = "")
+  out
+}
+
+results_len <- bind_rows(lapply(seq_len(nrow(grid)), function(i) fit_len(grid$sp[i], grid$ws[i])))
+
+# side by side: tree on % per reach  vs  tree on individual fish length
+comparison <- results %>%
+  select(species, watershed, reaches_pct = n_reaches, splits_pct = splits, loo_R2_pct = loo_R2) %>%
+  left_join(results_len %>% select(species, watershed, fish, splits_len = splits, cv_R2_len = cv_R2),
+            by = c("species", "watershed"))
+print(as.data.frame(comparison), right = FALSE)
+```
+`cv_R2`: R2 on reaches the tree has not seen (0 = no better than the mean length). The comparison table puts both
+tree types side by side: more splits do not mean a better model if `cv_R2` stays near 0.
+
+# *** Confusion Matrix
+A confusion matrix compares a predicted class with the true class, so it only exists for a classification tree
+(here: each fish small / large). It is not specific to random forests: any classifier has one.
+The regression trees above predict a number (a percentage or a length), so their equivalent is `loo_R2` / `cv_R2`.
+Because ~70 % of the fish are small, accuracy has to be read against the baseline (always guess "small");
+sensitivity (share of large fish found) and balanced accuracy (0.5 = no skill) show whether the tree finds the large fish at all.
+```{r confusion-matrix}
+# Only meaningful for a CLASSIFICATION tree: it compares predicted class with true class.
+# To be honest it needs held-out data: here all fish of a reach are held out together (reach-wise CV).
+minbucket_fish <- 30
+ctl_fish <- ctree_control(mincriterion = 0.95, minbucket = minbucket_fish, maxsurrogate = 3)
+
+confusion_one <- function(sp, ws, K = 10, seed = 42) {
+  label <- paste0(sp, " | ", ws)
+  ok    <- if (sp == "SAFO + SATR") filter(reach_ps_5, Watershed %in% ws_sets[[ws]])$ReachID
+           else make_reach_ps(trout_ps %>% filter(Species %in% species_sets[[sp]],
+                                                  Watershed %in% ws_sets[[ws]]))$ReachID
+  fish  <- trout_ps %>% filter(Species %in% species_sets[[sp]], Watershed %in% ws_sets[[ws]],
+                               ReachID %in% ok)
+  out <- tibble(species = sp, watershed = ws, fish = nrow(fish), reaches = length(ok),
+                accuracy = NA_real_, baseline = NA_real_, sensitivity = NA_real_,
+                specificity = NA_real_, balanced_acc = NA_real_)
+  if (length(ok) < min_reaches) { message(label, ": skipped (", length(ok), " reaches)"); return(out) }
+
+  vars <- env_vars[sapply(env_vars, function(v) n_distinct(fish[[v]], na.rm = TRUE) > 1)]
+  f    <- as.formula(paste("size ~", paste(vars, collapse = " + ")))
+  set.seed(seed)
+  fold <- setNames(sample(rep(seq_len(min(K, length(ok))), length.out = length(ok))), ok)[fish$ReachID]
+  pred <- factor(rep(NA, nrow(fish)), levels = levels(fish$size))
+  for (k in unique(fold)) {
+    tr <- fold != k
+    pred[!tr] <- predict(ctree(f, data = fish[tr, ], control = ctl_fish), newdata = fish[!tr, ])
+  }
+  tab <- table(Predicted = pred, Actual = fish$size)
+  tp <- tab["large", "large"]; fn <- tab["small", "large"]
+  tn <- tab["small", "small"]; fp <- tab["large", "small"]
+  out$accuracy    <- round((tp + tn) / sum(tab), 3)
+  out$baseline    <- round(max(prop.table(table(fish$size))), 3)        # always guess the majority class
+  out$sensitivity <- round(tp / (tp + fn), 3)                           # share of large fish found
+  out$specificity <- round(tn / (tn + fp), 3)                           # share of small fish found
+  out$balanced_acc <- round((out$sensitivity + out$specificity) / 2, 3) # 0.5 = no skill
+  cat("\n", label, " -- ", nrow(fish), " fish, ", length(ok), " reaches (cross-validated by reach)\n", sep = "")
+  print(tab)
+  out
+}
+
+conf_results <- bind_rows(lapply(seq_len(nrow(grid)), function(i) confusion_one(grid$sp[i], grid$ws[i])))
+print(as.data.frame(conf_results), right = FALSE)
+```
+habitat variables explain some variation in fish length (as shown by the regression trees).
+However:
+The same variables do not seem sufficient to reliably classify individual fish as "small" versus "large" under cross-validation.
+This is actually not surprising.
+Length is continuous and may respond gradually to habitat:
+- deeper pools → somewhat larger fish,
+- wider channels → somewhat larger fish,
+but there may not be clear habitat thresholds that cleanly separate large and small individuals.
+
+Reach-wise cross-validation revealed poor classification performance. For the combined dataset, overall accuracy was 70.2%, but this was only marginally higher than the majority-class baseline (69.9%). Sensitivity to detect large fish was low (10.5%), whereas specificity was high (95.9%). Balanced accuracy was 0.53, indicating little predictive skill beyond random classification. In several subsets, the model predicted only the majority class (small fish), yielding a balanced accuracy of 0.50.
+
+That's the key message: the classification trees are not really useful predictors, whereas the regression trees revealed some meaningful habitat-length relationships.
+
+# sampling date & fish size (growth)
+```{r}
+# ---- 3. Does sampling date matter? (it only spans 3 weeks in July) ----
+range(trout_ps$date)
+sm <- filter(trout_ps, Length < cut_mm)
+cor(sm$Length, as.numeric(sm$date), method = "spearman")        # small fish get longer later?
+r5 <- filter(reach_tab, n >= 5)
+cor(r5$p_large, as.numeric(r5$date), method = "spearman")        # later reaches have more large fish?
+```
+(Spearman's correlation determines the strength and direction of the monotonic relationship between your two variables rather than the strength and direction of the linear relationship between your two variables, [-1,1] - 0 implies no correlaition)
+
+--> date can be neglected
