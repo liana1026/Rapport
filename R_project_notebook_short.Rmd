@@ -698,7 +698,150 @@ legend("topright", legend = names(stream_cols_pca),
        pt.cex = 1.3, bty = "n", title = "Stream", cex = 0.8)
 ```
 
+# 9. PERMANOVA and test of dispersion
 
+```{r permanova-setup}
+# Hellinger distance (Euclidean on Hellinger-transformed data), same reaches as the RDA
+Y_hell <- decostand(Y, "hellinger")
+d <- vegdist(Y_hell, method = "euclidean")
 
+meta <- data.frame(
+  Stream  = factor(sub("[0-9]+$", "", rownames(Y_hell))),
+  HellGrp = factor(paste("Group", grp_hell[rownames(Y_hell)])),
+  row.names = rownames(Y_hell)
+)
+```
 
+## 9.1 By stream
 
+```{r permanova-stream}
+# PERMANOVA (test of differences in centroids)
+set.seed(42)
+adonis2(Y_hell ~ Stream, data = meta, method = "euclidean", permutations = 999)
+```
+
+```{r betadisper-stream, fig.width=7, fig.height=7}
+# TEST OF DISPERSION
+group <- meta$Stream
+bd_stream <- betadisper(d, group, type = "centroid", bias.adjust = FALSE)
+
+anova(bd_stream)
+set.seed(1)
+permutest(bd_stream, permutations = 999)
+TukeyHSD(bd_stream)
+
+plot(bd_stream, hull = TRUE, ellipse = FALSE, main = "Dispersion by stream")
+boxplot(bd_stream, las = 2, ylab = "Distance to centroid")
+```
+
+## 9.2 By Hellinger fish group
+(circular: the groups come from clustering the same fish data)
+
+```{r permanova-hell}
+set.seed(1)
+adonis2(Y_hell ~ HellGrp, data = meta, method = "euclidean", permutations = 999)
+```
+
+```{r betadisper-hell, fig.width=7, fig.height=7}
+group <- meta$HellGrp
+bd_hell <- betadisper(d, group, type = "centroid", bias.adjust = FALSE)
+
+anova(bd_hell)
+set.seed(1)
+permutest(bd_hell, permutations = 999)
+TukeyHSD(bd_hell)
+
+plot(bd_hell, hull = TRUE, ellipse = FALSE, col = pal[1:k],
+     main = "Dispersion by Hellinger group")
+boxplot(bd_hell, las = 2, ylab = "Distance to centroid")
+```
+
+# 10. Variation partitioning (Venn diagram)
+
+```{r varpart, fig.width=8, fig.height=7}
+# Fish (Hellinger) and standardised environmental variables
+Y_hell <- decostand(Y, "hellinger")
+X_s    <- as.data.frame(scale(X_t))
+
+# The 4 explanatory groups (only variables still in X_s are used)
+grp_vars <- list(
+  Substrate    = grep("^sub_", colnames(X_s), value = TRUE),
+  Temperature  = "MeanTempC",
+  Width_Depth  = c("width_mean", "width_cv", "depth_mean", "depth_cv"),
+  Pools_Riffles = c("pct_POOL", "pct_RIFF")
+)
+grp_vars <- lapply(grp_vars, intersect, colnames(X_s))
+print(grp_vars)
+
+X1 <- X_s[, grp_vars$Substrate,     drop = FALSE]
+X2 <- X_s[, grp_vars$Temperature,   drop = FALSE]
+X3 <- X_s[, grp_vars$Width_Depth,   drop = FALSE]
+X4 <- X_s[, grp_vars$Pools_Riffles, drop = FALSE]
+
+# Partitioning (adjusted R2)
+var_part_results <- varpart(Y_hell, X1, X2, X3, X4)
+var_part_results
+
+# Venn diagram
+showvarparts(4, Xnames = c("Substrate", "Temperature", "Width & depth", "Pools & riffles"))
+plot(var_part_results, digits = 2, Xnames = c("Substrate", "Temperature", "Width & depth", "Pools & riffles"),
+     bg = c("#DC4630", "#0000FF", "#6CBF4B", "#E8A04A"))
+
+# Significance of each group alone (marginal effect, ignoring the others)
+set.seed(42)
+anova(rda(Y_hell ~ ., data = X1), permutations = 999)
+anova(rda(Y_hell ~ ., data = X2), permutations = 999)
+anova(rda(Y_hell ~ ., data = X3), permutations = 999)
+anova(rda(Y_hell ~ ., data = X4), permutations = 999)
+
+# Significance of the pure effect of each group (the other three partialled out)
+others <- function(keep) do.call(cbind, list(X1, X2, X3, X4)[setdiff(1:4, keep)])
+set.seed(42)
+anova(rda(Y_hell, X1, others(1)), permutations = 999)   # [a] Substrate
+anova(rda(Y_hell, X2, others(2)), permutations = 999)   # Temperature
+anova(rda(Y_hell, X3, others(3)), permutations = 999)   # Width & depth
+anova(rda(Y_hell, X4, others(4)), permutations = 999)   # Pools & riffles
+```
+
+## 10b. Variation partitioning, 3 groups
+
+```{r varpart-3, fig.width=7, fig.height=6}
+Y_hell <- decostand(Y, "hellinger")
+X_s    <- as.data.frame(scale(X_t))
+
+# The 3 explanatory groups (only variables still in X_s are used)
+grp_vars3 <- list(
+  Substrate   = grep("^sub_", colnames(X_s), value = TRUE),
+  Temperature = "MeanTempC",
+  Morphology  = c("width_mean", "width_cv", "depth_mean", "depth_cv",
+                  "pct_POOL", "pct_RIFF")      # width/depth + pools/riffles
+)
+grp_vars3 <- lapply(grp_vars3, intersect, colnames(X_s))
+print(grp_vars3)
+
+X1 <- X_s[, grp_vars3$Substrate,   drop = FALSE]
+X2 <- X_s[, grp_vars3$Temperature, drop = FALSE]
+X3 <- X_s[, grp_vars3$Morphology,  drop = FALSE]
+
+# Partitioning (adjusted R2)
+var_part_results3 <- varpart(Y_hell, X1, X2, X3)
+var_part_results3
+
+# Venn diagram
+nm <- c("Substrate", "Temperature", "Width, depth,\npools & riffles")
+showvarparts(3, Xnames = nm)
+plot(var_part_results3, digits = 2, Xnames = nm,
+     bg = c("#DC4630", "#0000FF", "#6CBF4B"))
+
+# Significance of each group alone (marginal effect)
+set.seed(42)
+anova(rda(Y_hell ~ ., data = X1), permutations = 999)
+anova(rda(Y_hell ~ ., data = X2), permutations = 999)
+anova(rda(Y_hell ~ ., data = X3), permutations = 999)
+
+# Significance of the pure effect of each group (the other two partialled out)
+set.seed(42)
+anova(rda(Y_hell, X1, cbind(X2, X3)), permutations = 999)   # [a] Substrate
+anova(rda(Y_hell, X2, cbind(X1, X3)), permutations = 999)   # [b] Temperature
+anova(rda(Y_hell, X3, cbind(X1, X2)), permutations = 999)   # [c] Morphology
+```
